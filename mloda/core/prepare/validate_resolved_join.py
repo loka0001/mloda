@@ -25,11 +25,16 @@ def _stays_in_source_framework(record: ResolvedJoin) -> bool:
     return record.destination_framework is record.source_framework
 
 
-def _shared_consumer_writes_back(
-    records: tuple[ResolvedJoin, ...], uuid: UUID, shared_consumers: frozenset[UUID]
+def _reunites_branches(
+    records: tuple[ResolvedJoin, ...], uuid: UUID, first: ResolvedJoin, second: ResolvedJoin
 ) -> bool:
-    """True iff some record writes uuid back for a consumer the competing pair actually shares."""
-    return any(uuid in record.destination_uuids and record.consumers & shared_consumers for record in records)
+    """True iff some record writes one of the pair's two branches back into uuid for a consumer the pair shares."""
+    shared_consumers = first.consumers & second.consumers
+    branches = first.destination_uuids | second.destination_uuids
+    return any(
+        uuid in record.destination_uuids and record.source_uuids & branches and record.consumers & shared_consumers
+        for record in records
+    )
 
 
 def _orphaned_join_source_error(first: ResolvedJoin, second: ResolvedJoin) -> str:
@@ -56,12 +61,11 @@ def raise_on_orphaned_join_source(plan: ResolvedJoinPlan) -> None:
         if len(readers) < 2:
             continue
         for first, second in combinations(readers, 2):
-            shared_consumers = first.consumers & second.consumers
-            if not shared_consumers:
+            if not first.consumers & second.consumers:
                 continue
             if _stays_in_source_framework(first) and _stays_in_source_framework(second):
                 continue
-            if _shared_consumer_writes_back(plan.records, uuid, shared_consumers):
+            if _reunites_branches(plan.records, uuid, first, second):
                 continue
             raise ValueError(_orphaned_join_source_error(first, second))
 
