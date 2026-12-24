@@ -23,7 +23,11 @@ class ForecastingArtifact(BaseArtifact):
     - scaler: StandardScaler used to normalize features
     - feature_engineering_params: Parameters for feature engineering
     - training_metadata: Information about the training data
+
+    One such artifact per source column is nested under "columns", and one per forecast under "features".
     """
+
+    NESTING_KEYS = ("features", "columns")
 
     @classmethod
     def _serialize_artifact(cls, artifact: dict[str, Any]) -> str:
@@ -36,10 +40,11 @@ class ForecastingArtifact(BaseArtifact):
         Returns:
             A JSON string representation of the artifact
         """
-        if "columns" in artifact:
-            return json.dumps(
-                {"columns": {k: json.loads(cls._serialize_artifact(v)) for k, v in artifact["columns"].items()}}
-            )
+        for nesting in cls.NESTING_KEYS:
+            if nesting in artifact:
+                return json.dumps(
+                    {nesting: {k: json.loads(cls._serialize_artifact(v)) for k, v in artifact[nesting].items()}}
+                )
 
         # Create a copy of the artifact
         serializable_artifact = {}
@@ -77,12 +82,13 @@ class ForecastingArtifact(BaseArtifact):
         # Parse the JSON string
         serializable_artifact = json.loads(serialized_artifact)
 
-        if "columns" in serializable_artifact:
-            return {
-                "columns": {
-                    k: cls._deserialize_artifact(json.dumps(v)) for k, v in serializable_artifact["columns"].items()
+        for nesting in cls.NESTING_KEYS:
+            if nesting in serializable_artifact:
+                return {
+                    nesting: {
+                        k: cls._deserialize_artifact(json.dumps(v)) for k, v in serializable_artifact[nesting].items()
+                    }
                 }
-            }
 
         # Create a new artifact
         artifact = {}

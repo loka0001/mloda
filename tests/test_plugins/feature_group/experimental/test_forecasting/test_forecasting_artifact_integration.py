@@ -326,3 +326,99 @@ class TestForecastingTwinsUnderTwoTimeRules:
         session = mloda.prepare(features, compute_frameworks=[PandasDataFrame], plugin_collector=_twin_plugins())
 
         assert session.engine is not None
+
+
+class ForecastingTwoColumnsTestDataCreator(ATestDataCreator):
+    """Test data creator with a time column and two numeric columns."""
+
+    compute_framework = PandasDataFrame
+
+    @classmethod
+    def get_raw_data(cls) -> dict[str, Any]:
+        """Return the raw data as a dictionary."""
+        return {
+            "time_filter": [datetime(2025, 1, 1) + timedelta(days=i) for i in range(30)],
+            "sales": [10.0 + i + (i % 7) * 2 for i in range(30)],
+            "visits": [500.0 - 3 * i + (i % 5) for i in range(30)],
+        }
+
+
+class TestSeveralForecastsInOneRun:
+    LINEAR = "sales__linear_forecast_7day"
+    FOREST = "sales__randomforest_forecast_7day"
+    VISITS = "visits__linear_forecast_7day"
+
+    def _options(self, confidence_intervals: bool = False) -> Options:
+        options = Options({DefaultOptionKeys.reference_time: "time_filter"})
+        if confidence_intervals:
+            options.add_to_group(ForecastingFeatureGroup.OUTPUT_CONFIDENCE_INTERVALS, True)
+        return options
+
+    def _prepare(self, names: list[str], confidence_intervals: bool = False) -> mloda:
+        return mloda.prepare(
+            [Feature(name, self._options(confidence_intervals)) for name in names],
+            compute_frameworks=[PandasDataFrame],
+            plugin_collector=PluginCollector.enabled_feature_groups(
+                {ForecastingTwoColumnsTestDataCreator, EncodingFeatureGroup, ForecastingFeatureGroup}
+            ),
+        )
+
+    def _forbid_training(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def _no_refit(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("the second run refit instead of loading the artifact")
+
+        monkeypatch.setattr(PandasForecasting, "_train_model", classmethod(_no_refit))
+
+    @pytest.mark.parametrize("confidence_intervals", [False, True])
+    @pytest.mark.parametrize("names", [[LINEAR, FOREST], [LINEAR, VISITS], [LINEAR, FOREST, VISITS]])
+    def test_each_forecast_is_predicted_with_its_own_model(
+        self, names: list[str], confidence_intervals: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        session = self._prepare(names, confidence_intervals)
+        trained = session.run()
+        assert list(trained.artifacts) == [min(names)]
+
+        self._forbid_training(monkeypatch)
+        predicted = session.run(artifacts=trained.artifacts)
+
+        assert set(names) <= set(trained[0].columns)
+        assert list(predicted[0].columns) == list(trained[0].columns)
+        for column in trained[0].columns:
+            assert predicted[0][column].equals(trained[0][column]), column
+
+    def test_the_shared_artifact_loads_through_options(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        names = [self.LINEAR, self.FOREST]
+        trained = self._prepare(names).run()
+
+        self._forbid_training(monkeypatch)
+        options = self._options()
+        options.add_to_group(self.LINEAR, trained.artifacts[self.LINEAR])
+        predicted = mloda.run_all(
+            [Feature(name, options) for name in names],
+            compute_frameworks=[PandasDataFrame],
+            plugin_collector=PluginCollector.enabled_feature_groups(
+                {ForecastingTwoColumnsTestDataCreator, ForecastingFeatureGroup}
+            ),
+        )
+
+        for name in names:
+            assert predicted[0][name].equals(trained[0][name])
+
+    @pytest.mark.parametrize("other", [FOREST, VISITS])
+    def test_a_model_of_only_one_forecast_raises_for_the_others(self, other: str) -> None:
+        only_linear = self._prepare([self.LINEAR]).run().artifacts
+
+        with pytest.raises(ValueError, match=f"holds no model for '{other}'"):
+            self._prepare([self.LINEAR, other]).run(artifacts=only_linear)
+
+    def test_a_shared_artifact_serves_one_of_its_forecasts(self) -> None:
+        trained = self._prepare([self.LINEAR, self.FOREST]).run()
+
+        predicted = self._prepare([self.LINEAR]).run(artifacts=trained.artifacts)
+
+        assert predicted[0][self.LINEAR].equals(trained[0][self.LINEAR])
+
+    def test_a_single_forecast_keeps_its_artifact_format(self) -> None:
+        artifacts = self._prepare([self.LINEAR]).run().artifacts
+
+        assert "model" in json.loads(artifacts[self.LINEAR])

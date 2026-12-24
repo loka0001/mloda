@@ -93,6 +93,9 @@ class ForecastingFeatureGroup(TimeReferenceMixin, FeatureChainParserMixin, Opera
     `name~<suffix>~lower/~upper`), with one model per column. Request `name~<suffix>` for a
     single column; a forecast chained on `name` skips the bounds.
 
+    Forecasts with the same options that are trained in one run share one saved artifact, stored under the
+    alphabetically first feature name. It holds a model for each of them, so pass it back under that name.
+
     ## Supported Forecasting Algorithms
 
     - `linear`: Linear regression
@@ -243,6 +246,13 @@ class ForecastingFeatureGroup(TimeReferenceMixin, FeatureChainParserMixin, Opera
         # Collect all results before modifying the data
         results: list[tuple[str, Any]] = []
 
+        loaded_artifact = None
+        if features.artifact_to_load is not None:
+            loaded_artifact = cls.load_artifact(features)
+            if loaded_artifact is None:
+                raise ValueError("No artifact to load although it was requested.")
+        artifacts_to_save: dict[str, Any] = {}
+
         # Process each requested feature with the original clean data
         for feature in features.get_sorted_features():
             algorithm, horizon, time_unit, in_features = cls._extract_forecasting_parameters(feature)
@@ -268,12 +278,9 @@ class ForecastingFeatureGroup(TimeReferenceMixin, FeatureChainParserMixin, Opera
                     f"Available columns: {sorted(available_columns, key=str)}"
                 )
 
-            # Check if we have a trained model in the artifact
             model_artifact = None
-            if features.artifact_to_load is not None:
-                model_artifact = cls.load_artifact(features)
-                if model_artifact is None:
-                    raise ValueError("No artifact to load although it was requested.")
+            if loaded_artifact is not None:
+                model_artifact = cls._feature_artifact(loaded_artifact, feature.name, features.artifact_to_load)
 
             output_confidence_intervals = feature.options.get(cls.OUTPUT_CONFIDENCE_INTERVALS)
 
@@ -325,15 +332,36 @@ class ForecastingFeatureGroup(TimeReferenceMixin, FeatureChainParserMixin, Opera
                 if updated_artifact:
                     new_artifacts["" if suffix is None else suffix] = updated_artifact
 
-            owns_artifact = features.artifact_to_save == feature.name
-            if owns_artifact and new_artifacts and features.artifact_to_load is None:
-                features.save_artifact = {"columns": new_artifacts} if expanded else new_artifacts[""]
+            if new_artifacts:
+                artifacts_to_save[feature.name] = {"columns": new_artifacts} if expanded else new_artifacts[""]
+
+        if features.artifact_to_save is not None and artifacts_to_save:
+            # A run binds one artifact value per set, so several forecasts share the value of the first one.
+            features.save_artifact = (
+                {"features": artifacts_to_save}
+                if len(features.get_all_names()) > 1
+                else artifacts_to_save[features.artifact_to_save]
+            )
 
         # Add all results to the data at once
         for feature_name, result in results:
             data = add_column(data, feature_name, result)
 
         return data
+
+    @staticmethod
+    def _feature_artifact(loaded_artifact: Any, feature_name: str, artifact_name: str | None) -> Any:
+        """The part of a loaded artifact trained for this feature, raising ValueError when it holds none."""
+        if "features" in loaded_artifact:
+            trained = loaded_artifact["features"]
+        else:
+            trained = {artifact_name: loaded_artifact}
+        if feature_name not in trained:
+            raise ValueError(
+                f"The loaded artifact '{artifact_name}' holds no model for '{feature_name}', "
+                f"only for {sorted(trained)}. Train these forecasts in one run, or run each in a session of its own."
+            )
+        return trained[feature_name]
 
     @staticmethod
     def _requested_suffixes(feature: Feature) -> set[str | None] | None:
