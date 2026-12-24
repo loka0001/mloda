@@ -14,6 +14,13 @@ from mloda_plugins.feature_group.experimental.sklearn import sklearn_artifact
 from mloda_plugins.feature_group.experimental.sklearn.sklearn_artifact import SklearnArtifact
 from mloda.provider import FeatureSet
 from mloda.user import Options
+from mloda.user import PluginCollector
+from mloda.user import mloda
+from mloda_plugins.compute_framework.base_implementations.pandas.dataframe import PandasDataFrame
+from mloda_plugins.feature_group.experimental.sklearn.encoding.base import EncodingFeatureGroup
+from mloda_plugins.feature_group.experimental.sklearn.pipeline.base import SklearnPipelineFeatureGroup
+from mloda_plugins.feature_group.experimental.sklearn.scaling.base import ScalingFeatureGroup
+from tests.test_plugins.integration_plugins.test_data_creator import ATestDataCreator
 
 REAL_DEFAULT_STORAGE_DIR = sklearn_artifact.default_storage_dir
 
@@ -251,3 +258,107 @@ class TestSklearnArtifact:
             "sklearn_artifact_key_a.joblib",
             "sklearn_artifact_key_b.joblib",
         ]
+
+
+class SpeedTestDataCreator(ATestDataCreator):
+    """Numeric and text columns whose names cannot be file names."""
+
+    compute_framework = PandasDataFrame
+
+    @classmethod
+    def get_raw_data(cls) -> dict[str, Any]:
+        return {
+            "km/h": [0.0, 10.0, 20.0],
+            "km_h": [5.0, 50.0, 500.0],
+            LONG_COLUMN: [1.0, 2.0, 4.0],
+            "road/type": ["city", "motorway", "city"],
+        }
+
+
+LONG_COLUMN = "v" * 300
+
+
+class TestArtifactFileNames:
+    """Every key gets a file of its own, whatever characters it holds."""
+
+    KEYS = [
+        "km/h",
+        "km_h",
+        "km-h",
+        "km\\h",
+        "km:h",
+        "km h",
+        "KM_H",
+        "../km_h",
+        "a" * 193,
+        "a" * 194,
+        "a" * 300,
+        "a" * 299 + "b",
+        "\u00e9",
+        "e\u0301",
+        "",
+    ]
+
+    def _features(self, storage: Path) -> FeatureSet:
+        features = FeatureSet()
+        features.add(Feature("file_name_feature", Options({"artifact_storage_path": str(storage)})))
+        return features
+
+    def test_every_key_round_trips_through_its_own_file(self, tmp_path: Path) -> None:
+        features = self._features(tmp_path)
+        artifact = {key: {"value": number} for number, key in enumerate(self.KEYS)}
+
+        paths = SklearnArtifact.custom_saver(features, artifact)
+
+        assert paths is not None
+        assert SklearnArtifact.custom_loader(features) == artifact
+        assert {Path(path).parent for path in paths.values()} == {tmp_path}
+        # Also apart on file systems that ignore case
+        names = {path.name.lower() for path in tmp_path.iterdir()}
+        assert len(names) == len(self.KEYS)
+        assert all(name.isascii() and not set(name) & set('/\\<>:"|?* ') for name in names)
+
+    def test_plain_key_keeps_its_file_name(self, tmp_path: Path) -> None:
+        path = SklearnArtifact._get_artifact_file_path_for_key(self._features(tmp_path), "income__standard_scaled")
+        assert path.name == "sklearn_artifact_income__standard_scaled.joblib"
+
+    def test_file_saved_under_the_raw_name_still_loads_until_saved_again(self, tmp_path: Path) -> None:
+        import joblib
+
+        features = self._features(tmp_path)
+        joblib.dump({"value": "old"}, tmp_path / "sklearn_artifact_Income__standard_scaled.joblib")
+        assert SklearnArtifact.custom_loader(features) == {"Income__standard_scaled": {"value": "old"}}
+
+        SklearnArtifact.custom_saver(features, {"Income__standard_scaled": {"value": "new"}})
+        assert SklearnArtifact.custom_loader(features) == {"Income__standard_scaled": {"value": "new"}}
+
+    @pytest.mark.parametrize(
+        "names",
+        [
+            ["km/h__standard_scaled", "km_h__standard_scaled"],
+            ["km/h__minmax_scaled", f"{LONG_COLUMN}__minmax_scaled"],
+            ["road/type__onehot_encoded"],
+            ["road/type__label_encoded"],
+            ["km/h__sklearn_pipeline_scaling"],
+            [f"{LONG_COLUMN}__sklearn_pipeline_scaling"],
+        ],
+        ids=["scaling", "scaling-long", "onehot", "label", "pipeline", "pipeline-long"],
+    )
+    def test_train_and_predict(self, names: list[str], tmp_path: Path) -> None:
+        pytest.importorskip("sklearn")
+        session = mloda.prepare(
+            [Feature(name, Options({"artifact_storage_path": str(tmp_path)})) for name in names],
+            compute_frameworks=[PandasDataFrame],
+            plugin_collector=PluginCollector.enabled_feature_groups(
+                {SpeedTestDataCreator, ScalingFeatureGroup, EncodingFeatureGroup, SklearnPipelineFeatureGroup}
+            ),
+        )
+        trained = session.run()
+        assert set(trained.artifacts) == set(names)
+
+        with patch.object(SklearnArtifact, "save_sklearn_artifact", side_effect=AssertionError("trained again")):
+            predicted = session.run(artifacts=trained.artifacts)
+
+        assert len(predicted) == len(trained)
+        expected = {column: result[column].tolist() for result in trained for column in result.columns}
+        assert {column: result[column].tolist() for result in predicted for column in result.columns} == expected

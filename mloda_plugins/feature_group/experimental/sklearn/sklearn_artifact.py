@@ -2,10 +2,12 @@
 Artifact for storing fitted scikit-learn transformers and estimators.
 """
 
-import json
 import base64
+import hashlib
+import json
 import logging
 import os
+import re
 import stat
 import uuid
 from pathlib import Path
@@ -17,6 +19,14 @@ from mloda.provider import FeatureSet
 from mloda.provider import property_spec
 
 logger = logging.getLogger(__name__)
+
+# Keys that every file system stores as written: no separators or reserved characters, and nothing that a
+# case-insensitive or Unicode-normalizing file system (macOS, Windows) would merge with another key.
+_PLAIN_KEY = re.compile(r"[a-z0-9_.~-]+")
+# 255 bytes for a file name, less "sklearn_artifact_", ".joblib" and the 38 characters a temp file adds.
+_MAX_PLAIN_KEY_LENGTH = 193
+_HASHED_KEY = re.compile(r"=[a-z0-9_.~-]*=[0-9a-f]{64}")
+_READABLE_LENGTH = 40
 
 
 def default_storage_dir() -> Path:
@@ -157,6 +167,9 @@ class SklearnArtifact(BaseArtifact):
 
         try:
             for key, artifact_data in artifact.items():
+                if cls._file_key(key) != key:
+                    # The file name does not hold the key, so the file does.
+                    artifact_data = {"artifact_key": key, "artifact": artifact_data}
                 joblib.dump(artifact_data, temp_paths[key])
             # Each file is replaced atomically; the set of keys is not.
             for key, temp_path in temp_paths.items():
@@ -192,6 +205,14 @@ class SklearnArtifact(BaseArtifact):
                 )
         return storage_dir
 
+    @staticmethod
+    def _file_key(artifact_key: str) -> str:
+        """The key as used in the file name: itself when plain, else a readable part and its hash."""
+        if len(artifact_key) <= _MAX_PLAIN_KEY_LENGTH and _PLAIN_KEY.fullmatch(artifact_key):
+            return artifact_key
+        readable = re.sub(r"[^a-z0-9_.~-]+", "-", artifact_key.lower())[:_READABLE_LENGTH]
+        return f"={readable}={hashlib.sha256(artifact_key.encode()).hexdigest()}"
+
     @classmethod
     def _get_artifact_file_path_for_key(cls, features: FeatureSet, artifact_key: str) -> Path:
         """
@@ -204,7 +225,7 @@ class SklearnArtifact(BaseArtifact):
         Returns:
             Path object for the artifact file
         """
-        return cls._storage_dir(features, create=True) / f"sklearn_artifact_{artifact_key}.joblib"
+        return cls._storage_dir(features, create=True) / f"sklearn_artifact_{cls._file_key(artifact_key)}.joblib"
 
     @classmethod
     def custom_loader(cls, features: FeatureSet) -> Any | None:
@@ -228,19 +249,23 @@ class SklearnArtifact(BaseArtifact):
 
         # Find all sklearn artifact files
         pattern = "sklearn_artifact_*.joblib"
-        loaded_artifacts = {}
+        plain_artifacts = {}
+        hashed_artifacts = {}
 
         for file_path in storage_dir.glob(pattern):
             try:
                 # Extract artifact key from filename
                 filename = file_path.stem  # Remove .joblib extension
-                # Format: sklearn_artifact_{artifact_key}
+                # Format: sklearn_artifact_{file_key}
                 if filename.startswith("sklearn_artifact_"):
-                    artifact_key = filename[len("sklearn_artifact_") :]
+                    file_key = filename[len("sklearn_artifact_") :]
 
                     # Load the artifact
                     artifact_data = joblib.load(file_path)
-                    loaded_artifacts[artifact_key] = artifact_data
+                    if _HASHED_KEY.fullmatch(file_key):
+                        hashed_artifacts[artifact_data["artifact_key"]] = artifact_data["artifact"]
+                    else:
+                        plain_artifacts[file_key] = artifact_data
 
             except Exception as e:
                 # The reason as text, not the exception: an object in LogRecord.args pins its traceback,
@@ -248,6 +273,8 @@ class SklearnArtifact(BaseArtifact):
                 logger.warning("Failed to load artifact from %s: %s", file_path, contained_raise_reason(e))
                 continue
 
+        # Keys with a hashed name today can have an older file under the plain name; the hashed one is newer.
+        loaded_artifacts = {**plain_artifacts, **hashed_artifacts}
         if loaded_artifacts:
             return loaded_artifacts
         else:
